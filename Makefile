@@ -1,4 +1,4 @@
-TARGETS := menu all bootstrap macos core apps dev update stow ssh gpg sublime tailscale karabiner ccr
+TARGETS := menu all bootstrap macos core apps dev update stow ssh gpg sublime tailscale karabiner ccr intune-watch
 
 FLOW := ./scripts/opinionated-flow.sh
 
@@ -74,3 +74,7 @@ karabiner:
 # Defaults to serve: Funnel is per port, and other tailnet-only routes share 443.
 ccr:
 	./scripts/install-ccr-web.sh --$(or $(call cli,MODE),serve)
+
+# Opt-in; not part of any phase.
+intune-watch:
+	./scripts/install-intune-watch.sh $(if $(call cli,OFF),--off)

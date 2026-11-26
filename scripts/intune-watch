@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# intune-watch - records what Intune changes on this Mac and which MDM commands
+# it sends. Read-only: it never touches Intune's files or traffic. Stdlib only:
+# launchd runs it hourly with the system python.
+#
+# Each run compares snapshots (apps, launchd jobs, profiles, enrollment, system
+# extensions, FileVault, firewall) with the previous run and reads new mdmclient
+# log entries and new Intune agent log lines. Changes go to events.md and raise a
+# notification; every run appends a heartbeat line, so a broken source shows up
+# as an error rather than as "nothing new". The first run records a baseline
+# without notifying.
+
+import glob
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("INTUNE_WATCH_DIR")
+STATE_DIR = os.path.join(ROOT, "state") if ROOT else os.path.join(HOME, "Library", "Application Support", "intune-watch")
+LOG_DIR = os.path.join(ROOT, "logs") if ROOT else os.path.join(HOME, "Library", "Logs", "intune-watch")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+EVENTS = os.path.join(LOG_DIR, "events.md")
+HEARTBEAT = os.path.join(LOG_DIR, "heartbeat.log")
+RAW_MDM = os.path.join(LOG_DIR, "mdmclient.log")
+RAW_AGENT = os.path.join(LOG_DIR, "intune-agent.log")
+
+APP_DIRS = ["/Applications", "/Applications/Utilities", os.path.join(HOME, "Applications")]
+LAUNCHD_DIRS = [
+    "/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+    "/Library/PrivilegedHelperTools",
+    os.path.join(HOME, "Library", "LaunchAgents"),
+]
+AGENT_LOG_GLOBS = [
+    "/Library/Logs/Microsoft/**/*.log",
+    os.path.join(HOME, "Library", "Logs", "Microsoft", "**", "*.log"),
+]
+
+# Apple's MDM command RequestTypes; a log line naming one is a command the server sent.
+MDM_COMMANDS = (
+    "DeviceInformation InstalledApplicationList ManagedApplicationList SecurityInfo ProfileList "
+    "CertificateList ProvisioningProfileList Restrictions UserList AvailableOSUpdates OSUpdateStatus "
+    "InstallProfile RemoveProfile InstallApplication RemoveApplication InstallEnterpriseApplication "
+    "InstallMedia DeviceLock EraseDevice ClearPasscode RestartDevice ShutDownDevice SetFirmwarePassword "
+    "VerifyFirmwarePassword SetRecoveryLock VerifyRecoveryLock RotateFileVaultKey SetAutoAdminPassword "
+    "ScheduleOSUpdate ScheduleOSUpdateScan EnableRemoteDesktop DisableRemoteDesktop Settings "
+    "DeclarativeManagement ActivationLockBypassCode ContentCaching LOMDeviceRequest UnlockUserAccount "
+    "DeleteUser LogOutUser EnableLostMode DisableLostMode DeviceLocation PlayLostModeSound"
+).split()
+MDM_RE = re.compile(r"\b(" + "|".join(MDM_COMMANDS) + r")\b")
+AGENT_RE = re.compile(r"script|policy|attribute|install|uninstall|compliance|inventory|upload|report", re.I)
+
+
+def run(args, timeout=120):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0 and not p.stdout:
+        raise RuntimeError((p.stderr or "exit %d" % p.returncode).strip().splitlines()[-1])
+    return p.stdout
+
+
+def snap_apps():
+    items = []
+    for d in APP_DIRS:
+        for app in sorted(glob.glob(os.path.join(d, "*.app"))):
+            info = {}
+            try:
+                with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+                    info = plistlib.load(f)
+            except Exception:
+                pass
+            items.append("%s %s (%s)" % (app, info.get("CFBundleShortVersionString", "?"), info.get("CFBundleIdentifier", "?")))
+    return items
+
+
+def snap_launchd():
+    items = []
+    for d in LAUNCHD_DIRS:
+        try:
+            items += [os.path.join(d, n) for n in sorted(os.listdir(d))]
+        except FileNotFoundError:
+            pass
+    return items
+
+
+def snap_profiles():
+    data = json.loads(run(["/usr/sbin/system_profiler", "SPConfigurationProfileDataType", "-json"]))
+    items = []
+
+    def walk(node, scope):
+        for it in node.get("_items", []):
+            if "spconfigprofile_profile_identifier" in it:
+                payloads = ",".join(sorted(p.get("_name", "?") for p in it.get("_items", [])))
+                items.append("%s: %s (%s) [%s]" % (scope, it.get("_name"), it["spconfigprofile_profile_identifier"], payloads))
+            else:
+                walk(it, it.get("_name", scope))
+
+    for top in data.get("SPConfigurationProfileDataType", []):
+        walk({"_items": [top]}, top.get("_name", "?"))
+    return items
+
+
+def snap_lines(args):
+    return [l.strip() for l in run(args).splitlines() if l.strip()]
+
+
+SNAPSHOTS = {
+    "apps": snap_apps,
+    "launchd": snap_launchd,
+    "profiles": snap_profiles,
+    "enrollment": lambda: snap_lines(["/usr/bin/profiles", "status", "-type", "enrollment"]),
+    "system extensions": lambda: [l for l in snap_lines(["/usr/bin/systemextensionsctl", "list"]) if "extension(s)" not in l],
+    "filevault": lambda: snap_lines(["/usr/bin/fdesetup", "status"]),
+    "firewall": lambda: snap_lines(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate", "--getstealthmode"]),
+}
+
+
+def read_mdm_log(since):
+    # Info-level entries may be gone by the next run; the cursor keeps sleep gaps covered.
+    start = (since - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
+    out = run(["/usr/bin/log", "show", "--start", start, "--predicate", 'process == "mdmclient"', "--style", "ndjson", "--info"], timeout=600)
+    scanned, redacted, hits, local, last_ts = 0, 0, [], [], since.strftime("%Y-%m-%d %H:%M:%S")
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        ts, msg = e.get("timestamp", ""), e.get("eventMessage", "")
+        if ts[:19] <= since.strftime("%Y-%m-%d %H:%M:%S"):
+            continue
+        scanned += 1
+        last_ts = max(last_ts, ts[:19])
+        if "<private>" in msg:
+            redacted += 1
+        if MDM_RE.search(msg) or "RequestType" in msg:
+            # macOS's own processes (e.g. Screen Sharing) ask mdmclient over XPC; those are not from the server.
+            (local if "XPC request" in msg else hits).append("%s %s" % (ts[:19], msg))
+    return scanned, redacted, hits, local, last_ts
+
+
+def read_agent_logs(offsets):
+    files, new_lines, notable = {}, [], []
+    for pattern in AGENT_LOG_GLOBS:
+        for path in glob.glob(pattern, recursive=True):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            prev = offsets.get(path, {})
+            pos = prev.get("pos", 0) if prev.get("ino") == st.st_ino and prev.get("pos", 0) <= st.st_size else 0
+            try:
+                with open(path, "r", errors="replace") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    pos = f.tell()
+            except PermissionError:
+                files[path] = {"ino": st.st_ino, "pos": prev.get("pos", 0), "denied": True}
+                continue
+            files[path] = {"ino": st.st_ino, "pos": pos}
+            for l in chunk.splitlines():
+                tagged = "%s: %s" % (os.path.basename(path), l)
+                new_lines.append(tagged)
+                if AGENT_RE.search(l):
+                    notable.append(tagged)
+    return files, new_lines, notable
+
+
+def append(path, text):
+    with open(path, "a") as f:
+        f.write(text)
+
+
+def notify(text):
+    script = 'display notification %s with title "Intune watch"' % json.dumps(text)
+    subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True)
+
+
+def main():
+    os.umask(0o077)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+    except (FileNotFoundError, ValueError):
+        state = {}
+    first = not state
+    now = datetime.now()
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    status, changes = [], []
+
+    snaps = state.get("snapshots", {})
+    for name, fn in SNAPSHOTS.items():
+        try:
+            cur = fn()
+        except Exception as e:
+            status.append("%s=error(%s)" % (name, e))
+            continue
+        status.append("%s=%d" % (name, len(cur)))
+        old = snaps.get(name)
+        if old is not None:
+            added = sorted(set(cur) - set(old))
+            removed = sorted(set(old) - set(cur))
+            changes += ["+ %s: %s" % (name, x) for x in added] + ["- %s: %s" % (name, x) for x in removed]
+        snaps[name] = cur
+    state["snapshots"] = snaps
+
+    cursor = state.get("mdm_cursor")
+    since = datetime.strptime(cursor, "%Y-%m-%d %H:%M:%S") if cursor else now
+    try:
+        scanned, redacted, hits, local, last_ts = read_mdm_log(since)
+        status.append("mdmclient=%d scanned/%d commands/%d local/%d redacted" % (scanned, len(hits), len(local), redacted))
+        if hits or local:
+            append(RAW_MDM, "".join(h + "\n" for h in hits) + "".join("local " + h + "\n" for h in local))
+        if hits:
+            changes += ["MDM command: %s" % h for h in hits]
+        state["mdm_cursor"] = last_ts
+    except Exception as e:
+        status.append("mdmclient=error(%s)" % e)
+
+    offsets = state.get("agent_logs", {})
+    files, new_lines, notable = read_agent_logs(offsets)
+    denied = [p for p, v in files.items() if v.get("denied")]
+    status.append("agent logs=%d files/%d new lines/%d denied" % (len(files), len(new_lines), len(denied)))
+    if new_lines and not first:
+        append(RAW_AGENT, "## %s\n%s\n" % (stamp, "\n".join(new_lines)))
+        changes += ["Intune agent: %s" % l for l in notable]
+    for p in denied:
+        if not offsets.get(p, {}).get("denied"):
+            changes.append("Intune agent log not readable without root: %s" % p)
+    state["agent_logs"] = files
+
+    if first:
+        append(EVENTS, "## %s baseline\n\n%s\n\n" % (stamp, "\n".join("- " + s for s in status)))
+    elif changes:
+        append(EVENTS, "## %s\n\n%s\n\n" % (stamp, "\n".join("- " + c for c in changes)))
+        notify("%d change(s) since last check; see %s" % (len(changes), EVENTS.replace(HOME, "~")))
+    append(HEARTBEAT, "%s %s%s\n" % (stamp, "baseline " if first else "", " ".join(status)))
+
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+    print("%s: %d change(s); %s" % (stamp, len(changes), " ".join(status)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

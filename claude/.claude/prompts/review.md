@@ -54,7 +54,7 @@ Before writing the review packet, reread the focus areas and rewrite any that st
 
 ## Send the review packet
 
-Write `round-<k>/review-packet.md` with the intent and CONTEXT, the frozen SHA and worktree path, the diff files, the discussion digest, previous findings with IDs and statuses, the round number, rung, and the admissibility rule from "Apply the ladder", the advisor's focus areas, and the herdr runbook's "Reviewer output format" block, verbatim. Leave out the advisor's own suspicions so reviewers look with fresh eyes. Launch reviewers in the worktree and dispatch the same packet to each with the runbook's packet line, naming its own TASK/ATTEMPT, such as `pr<N>-r<k>-rev-a/1`.
+Write `round-<k>/review-packet.md` with the intent and CONTEXT, the frozen SHA and worktree path, the diff files, the discussion digest, previous findings with IDs and statuses, the round number, rung, and the admissibility rule from "Apply the ladder", the rules from "Weigh edge cases", the advisor's focus areas, and the herdr runbook's "Reviewer output format" block, verbatim. Leave out the advisor's own suspicions so reviewers look with fresh eyes. Launch reviewers in the worktree and dispatch the same packet to each with the runbook's packet line, naming its own TASK/ATTEMPT, such as `pr<N>-r<k>-rev-a/1`.
 
 Reviewers work independently and never see each other's findings. For a split review, each still gets the whole diff, with `Your area: <area>.` appended to its dispatch line; otherwise every reviewer gets all focus areas. The output format tells reviewers not to open other files under `.agents/`, but their read tools can, so capture each response in full to your session's scratch directory and close that reviewer's tab. Move the captures to `round-<k>/reviewer-<a|b|c>.md` only once every reviewer of the round has settled.
 
@@ -68,6 +68,15 @@ Dripping nits across rounds wastes the author's time, so everything that survive
 - Rung 3 and later: if nothing above nit remains, list the few important nits but treat the review as an approval.
 
 There is no quota; the count may rise when admissible findings justify it. Record inadmissible findings in the handover as `dropped_by_ladder`, and every new finding with its admission reason. After a force-push with missing history, keep the rung; if you cannot tell whether a minor or nit touches changed code, record it as `deferred` rather than raising it.
+
+## Weigh edge cases
+
+A fix adds code, and new code has edge cases of its own, so later rounds can chase rarer and rarer inputs and push the author toward complex handling for cases that never happen. These rules keep the review on cases that can occur.
+
+- Label every edge-case finding by how it can occur, with its source in the proof: `seen` (in real data, the ticket, or a fixture taken from real files), `plausible` (a combination of shapes that each occur in real data, naming where each comes from), or `constructed` (reached only by inputs no real source produces). Reviewers give the label; the advisor checks it like any other proof.
+- Set severity by likelihood and consequence. A `constructed` case is a nit at most, or dropped. A rare `plausible` case is minor at most when the code already fails loudly on it (rejects the input with a clear error). A silent wrong result (wrong data stored, money or records misbooked, data lost) stays major or above however rare, and so does a fix that would turn a loud failure into a silent one.
+- For a rare case, the suggested fix is to fail loudly with a clear error, not to add handling logic. Suggest handling only when the case is `seen`, or when failing would block real users.
+- From rung 3: a new blocker or major in the PR's own fix code, in the same area as an earlier finding (a chain such as F6 and then an F6 follow-up), is not drafted as a finding on its own. The judgment asks whether the review is reaching too far or the approach is fragile, and the result puts that question to the user with the options: accept it with a loud failure, narrow the scope, or change the design. Raise it as a finding only when the case is `seen` or the result is silent and wrong.
 
 ## Merge and check
 
@@ -91,7 +100,7 @@ This rule covers every reproduction file outside `.agents/reviews/pr<N>/`. Befor
 
 ## Judge
 
-Send the advisor a judgment packet with every candidate, its reviewers, your checks, reproduction results, previous statuses, and the ladder state. Ask it to try to disprove each finding, set the final severity, and apply the ladder and quality filter. For a finding about duplication or the wrong layer, it says whether the fix is a note or a move, and rates by consequence: a new copy of a rule that must change together with the others is at least minor. Its response is the TASK/ATTEMPT line, the final list of findings that remain open in the reviewer output format with each finding's ID (a new ID for a new finding), a `Statuses:` line for previous findings now fixed or withdrawn, then `Verdict: request changes`, `Verdict: comment`, or `Verdict: approve`, then optional `Notes:` explaining drops, with no code fence around any of it. The verdict line follows even after `No findings.`; the reviewer rule that nothing follows does not apply to the advisor. The advisor names missing evidence for you to gather.
+Send the advisor a judgment packet with every candidate, its reviewers, your checks, reproduction results, previous statuses, and the ladder state. Ask it to try to disprove each finding, set the final severity, and apply the ladder, the edge-case rules, and the quality filter. For a finding about duplication or the wrong layer, it says whether the fix is a note or a move, and rates by consequence: a new copy of a rule that must change together with the others is at least minor. Its response is the TASK/ATTEMPT line, the final list of findings that remain open in the reviewer output format with each finding's ID (a new ID for a new finding), a `Statuses:` line for previous findings now fixed or withdrawn, then `Verdict: request changes`, `Verdict: comment`, or `Verdict: approve`, then optional `Notes:` explaining drops, with no code fence around any of it. The verdict line follows even after `No findings.`; the reviewer rule that nothing follows does not apply to the advisor. The advisor names missing evidence for you to gather.
 
 ## Write the result and handover
 

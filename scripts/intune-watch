@@ -136,6 +136,9 @@ def read_mdm_log(since):
         last_ts = max(last_ts, ts[:19])
         if "<private>" in msg:
             redacted += 1
+        # XPC plumbing names services after commands (com.apple.managedclient.pds.EraseDevice); not a command.
+        if "activating connection" in msg:
+            continue
         if MDM_RE.search(msg) or "RequestType" in msg:
             # macOS's own processes (e.g. Screen Sharing) ask mdmclient over XPC; those are not from the server.
             (local if "XPC request" in msg else hits).append("%s %s" % (ts[:19], msg))
@@ -161,10 +164,12 @@ def read_agent_logs(offsets):
                 files[path] = {"ino": st.st_ino, "pos": prev.get("pos", 0), "denied": True}
                 continue
             files[path] = {"ino": st.st_ino, "pos": pos}
+            # Other Microsoft logs (AutoUpdate, Company Portal) are routine; keep them raw, report only Intune's.
+            intune = "/intune/" in path.lower()
             for l in chunk.splitlines():
                 tagged = "%s: %s" % (os.path.basename(path), l)
                 new_lines.append(tagged)
-                if AGENT_RE.search(l):
+                if intune and AGENT_RE.search(l):
                     notable.append(tagged)
     return files, new_lines, notable
 

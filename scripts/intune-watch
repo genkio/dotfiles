@@ -53,7 +53,16 @@ MDM_COMMANDS = (
     "DeleteUser LogOutUser EnableLostMode DisableLostMode DeviceLocation PlayLostModeSound"
 ).split()
 MDM_RE = re.compile(r"\b(" + "|".join(MDM_COMMANDS) + r")\b")
+# What Intune polls on a schedule; logged and counted, but not worth a notification.
+ROUTINE = set(
+    "DeviceInformation InstalledApplicationList ManagedApplicationList SecurityInfo ProfileList CertificateList "
+    "ProvisioningProfileList DeclarativeManagement ActivationLockBypassCode UserList AvailableOSUpdates OSUpdateStatus".split()
+)
+REQUEST_RE = re.compile(r"Processing server request: (\w+)")
+ENTRY_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d:\d+ \| ")
 AGENT_RE = re.compile(r"script|policy|attribute|install|uninstall|compliance|inventory|upload|report", re.I)
+NUM_RE = re.compile(r"\b[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b|\b\d+\b")
+SEEN_MAX = 5000
 
 
 def run(args, timeout=120):
@@ -124,6 +133,7 @@ def read_mdm_log(since):
     start = (since - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
     out = run(["/usr/bin/log", "show", "--start", start, "--predicate", 'process == "mdmclient"', "--style", "ndjson", "--info"], timeout=600)
     scanned, redacted, hits, local, last_ts = 0, 0, [], [], since.strftime("%Y-%m-%d %H:%M:%S")
+    requests, notable = {}, []
     for line in out.splitlines():
         try:
             e = json.loads(line)
@@ -136,13 +146,28 @@ def read_mdm_log(since):
         last_ts = max(last_ts, ts[:19])
         if "<private>" in msg:
             redacted += 1
+        # XPC plumbing names services after commands (com.apple.managedclient.pds.EraseDevice); not a command.
+        if "activating connection" in msg:
+            continue
         if MDM_RE.search(msg) or "RequestType" in msg:
             # macOS's own processes (e.g. Screen Sharing) ask mdmclient over XPC; those are not from the server.
             (local if "XPC request" in msg else hits).append("%s %s" % (ts[:19], msg))
-    return scanned, redacted, hits, local, last_ts
+        m = REQUEST_RE.search(msg)
+        if m:
+            requests[m.group(1)] = requests.get(m.group(1), 0) + 1
+            if m.group(1) not in ROUTINE:
+                notable.append("%s %s" % (ts[:19], " ".join(msg.split())))
+    return scanned, redacted, hits, local, last_ts, requests, notable
 
 
-def read_agent_logs(offsets):
+def agent_key(entry):
+    # Drop the timestamp, level and thread columns so a repeat of the same message matches.
+    # Stop at the first dictionary dump: its key order changes every time.
+    parts = re.split(r"[\[{]", entry, 1)[0].split(" | ")
+    return NUM_RE.sub("#", " | ".join(parts[4:]) if len(parts) > 4 else parts[0]).strip()
+
+
+def read_agent_logs(offsets, seen):
     files, new_lines, notable = {}, [], []
     for pattern in AGENT_LOG_GLOBS:
         for path in glob.glob(pattern, recursive=True):
@@ -161,11 +186,21 @@ def read_agent_logs(offsets):
                 files[path] = {"ino": st.st_ino, "pos": prev.get("pos", 0), "denied": True}
                 continue
             files[path] = {"ino": st.st_ino, "pos": pos}
+            # Other Microsoft logs (AutoUpdate, Company Portal) are routine; keep them raw, report only Intune's.
+            intune = "/intune/" in path.lower()
+            entries = []
             for l in chunk.splitlines():
-                tagged = "%s: %s" % (os.path.basename(path), l)
-                new_lines.append(tagged)
-                if AGENT_RE.search(l):
-                    notable.append(tagged)
+                new_lines.append("%s: %s" % (os.path.basename(path), l))
+                if entries and not ENTRY_RE.match(l):
+                    entries[-1] += "\n" + l
+                else:
+                    entries.append(l)
+            for entry in entries:
+                # The agent repeats its status every minute; report each kind of message once, ever.
+                key = agent_key(entry)
+                if intune and AGENT_RE.search(entry) and key and key not in seen:
+                    seen[key] = None
+                    notable.append("%s: %s" % (os.path.basename(path), entry.split("\n", 1)[0]))
     return files, new_lines, notable
 
 
@@ -212,18 +247,20 @@ def main():
     cursor = state.get("mdm_cursor")
     since = datetime.strptime(cursor, "%Y-%m-%d %H:%M:%S") if cursor else now
     try:
-        scanned, redacted, hits, local, last_ts = read_mdm_log(since)
+        scanned, redacted, hits, local, last_ts, requests, notable_mdm = read_mdm_log(since)
         status.append("mdmclient=%d scanned/%d commands/%d local/%d redacted" % (scanned, len(hits), len(local), redacted))
+        status.append("requests=%s" % (",".join("%s:%d" % kv for kv in sorted(requests.items())) or "none"))
         if hits or local:
             append(RAW_MDM, "".join(h + "\n" for h in hits) + "".join("local " + h + "\n" for h in local))
-        if hits:
-            changes += ["MDM command: %s" % h for h in hits]
+        changes += ["MDM command: %s" % h for h in notable_mdm]
         state["mdm_cursor"] = last_ts
     except Exception as e:
         status.append("mdmclient=error(%s)" % e)
 
     offsets = state.get("agent_logs", {})
-    files, new_lines, notable = read_agent_logs(offsets)
+    seen = dict.fromkeys(state.get("agent_seen", []))
+    files, new_lines, notable = read_agent_logs(offsets, seen)
+    state["agent_seen"] = list(seen)[-SEEN_MAX:]
     denied = [p for p, v in files.items() if v.get("denied")]
     status.append("agent logs=%d files/%d new lines/%d denied" % (len(files), len(new_lines), len(denied)))
     if new_lines and not first:

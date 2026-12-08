@@ -77,7 +77,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await fsp.readFile(path.join(ASSETS, 'annotate.js')), { 'Content-Type': TYPES['.js'] })
     }
     const site = req.headers['sec-fetch-site']
-    if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, 'forbidden')
+    // A link from another site (the review desk) may open a page: a top-level navigation lets that site
+    // read nothing back. Every other cross-site request, notes writes included, stays refused.
+    const openPage = req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' &&
+      req.headers['sec-fetch-dest'] === 'document' && /\.html?$/i.test(url.pathname)
+    if (site && site !== 'same-origin' && site !== 'none' && !openPage) return send(res, 403, 'forbidden')
     const file = localPath(url.pathname)
     if (!file) return send(res, 403, 'outside home')
     const ext = path.extname(file).toLowerCase()

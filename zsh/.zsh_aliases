@@ -431,10 +431,13 @@ alias x="clear"
 
 alias xx="exit"
 alias ff="fastfetch"
-alias ls="eza --group-directories-first"
-alias ll="eza --group-directories-first --all -lh"
-alias lt="eza --group-directories-first --tree --level=2 --icons"
-alias lti="eza --group-directories-first --all --tree --icons"
+# Not inside Claude Code sessions (they set CLAUDECODE): a background ls that ran eza hung a session as busy.
+if [[ -z $CLAUDECODE ]]; then
+  alias ls="eza --group-directories-first"
+  alias ll="eza --group-directories-first --all -lh"
+  alias lt="eza --group-directories-first --tree --level=2 --icons"
+  alias lti="eza --group-directories-first --all --tree --icons"
+fi
 vi() {
   if [[ $# -gt 0 ]]; then
     nvim "$@"

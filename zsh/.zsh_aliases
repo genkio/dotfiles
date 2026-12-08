@@ -353,7 +353,8 @@ _unzip_archive() {
 
   local tool
   case "${entry:l}" in
-    *.zip)
+    *.zip|*.zip.001)
+      [[ "${entry:l}" == *.zip.001 ]] && base="${base:r}"
       tool="${commands[7zz]:-${commands[7z]}}"
       if [[ -z "$tool" ]]; then
         echo "unzip: 7-Zip executable not found"
@@ -405,7 +406,7 @@ unzip() {
     local -A seen
     local archive
 
-    raw_archives=("$src"/*.zip(N) "$src"/*.ZIP(N) "$src"/*.rar(N) "$src"/*.RAR(N))
+    raw_archives=("$src"/*.zip(N) "$src"/*.ZIP(N) "$src"/*.zip.001(N) "$src"/*.ZIP.001(N) "$src"/*.rar(N) "$src"/*.RAR(N))
     for archive in "${raw_archives[@]}"; do
       [[ -n "${seen[$archive]}" ]] && continue
       [[ "${archive:t:l}" == *.part<2->.rar ]] && continue

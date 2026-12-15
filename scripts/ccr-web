@@ -4,6 +4,7 @@
 # or funnel. Stdlib only: launchd runs it with the system python.
 
 import glob
+import hashlib
 import hmac
 import json
 import os
@@ -213,7 +214,9 @@ def session_row(a):
 
 
 def running_sessions():
-    return sorted((session_row(a) for a in claude_agents()), key=lambda a: a["startedAt"], reverse=True)
+    # herd- sessions are reviewer and worker panes driven by other sessions.
+    agents = (a for a in claude_agents() if not (a.get("name") or "").startswith("herd-"))
+    return sorted((session_row(a) for a in agents), key=lambda a: a["startedAt"], reverse=True)
 
 
 def trusted(path):
@@ -405,6 +408,10 @@ li .meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-s
 li .meta .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 li .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; }
 li .actions:empty { display: none; }
+li .note { margin-top: 6px; font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+li textarea { display: block; width: 100%; min-height: 72px; margin-top: 8px; padding: 8px; font: inherit; font-size: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); resize: vertical; }
+li .act { width: auto; margin: 0; padding: 0; background: none; color: var(--muted); font-size: 13px; font-weight: 500; }
+li.pinned .name::before { content: "📌 "; }
 li .problem { margin-top: 6px; font-size: 13px; color: var(--bad); }
 .dot.problem { background: var(--bad); }
 li .open { font-size: 14px; font-weight: 500; color: var(--accent); text-decoration: none; }
@@ -424,7 +431,7 @@ button .spin { margin-right: 8px; }
 @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2s; } .dot.busy { animation: none; } }
 .empty { padding: 12px; color: var(--muted); font-size: 14px; }
 .ok { color: var(--ok); } .bad { color: var(--bad); }
-#auth[hidden], #form[hidden] { display: none; }
+#auth[hidden], #form[hidden], #more[hidden] { display: none; }
 .link { background: none; color: var(--muted); font-size: 13px; font-weight: 400; padding: 6px; margin-top: 12px; }
 </style>
 </head>
@@ -449,11 +456,13 @@ button .spin { margin-right: 8px; }
   <pre id="out"></pre>
   <h2><span>Running<span class="count" id="count"></span></span> <button id="refresh" type="button">Refresh</button></h2>
   <ul id="sessions"><li class="empty"><span class="spin"></span></li></ul>
+  <button class="link" id="more" type="button" hidden></button>
   <button class="link" id="forget" type="button">Forget token</button>
 </form>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
+const PAGE_VERSION = "__PAGE_VERSION__";
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
@@ -537,8 +546,31 @@ function sessionRow(s) {
     actions.append(open);
   }
   if (s.attach) actions.append(copyButton(s.attach));
+  const pin = el("button", { type: "button", className: "act", textContent: pins[s.id] ? "Unpin" : "Pin" });
+  pin.onclick = (e) => {
+    e.stopPropagation();
+    if (pins[s.id]) delete pins[s.id]; else pins[s.id] = true;
+    local.write("ccr-pins", pins);
+    render();
+  };
+  const noteButton = el("button", { type: "button", className: "act", textContent: editing === s.id ? "Done" : notes[s.id] ? "Edit note" : "Note" });
+  noteButton.onclick = (e) => {
+    e.stopPropagation();
+    editing = editing === s.id ? null : s.id;
+    render();
+    if (editing) document.querySelector("li textarea")?.focus();
+  };
+  actions.append(pin, noteButton);
   main.append(title(s), meta);
   if (s.problem) main.append(el("div", { className: "problem", textContent: s.problem }));
+  if (editing === s.id) {
+    const area = el("textarea", { value: notes[s.id] || "", placeholder: "Note, kept in this browser" });
+    area.onclick = (e) => e.stopPropagation();
+    area.oninput = () => setNote(s.id, area.value);
+    main.append(area);
+  } else if (notes[s.id]) {
+    main.append(el("div", { className: "note", textContent: notes[s.id] }));
+  }
   main.append(actions);
   const end = el("button", { type: "button", className: "end", textContent: "×", title: "End session" });
   end.setAttribute("aria-label", "End " + s.name);
@@ -551,32 +583,78 @@ function sessionRow(s) {
       const r = await api("end", { id: s.id });
       out.className = r.ok ? "ok" : "bad";
       out.textContent = r.output;
+      if (r.ok) forget(s.id);
     } catch (err) {
       out.className = "bad"; out.textContent = String(err.message || err);
     }
     loadSessions();
   };
+  if (pins[s.id]) li.classList.add("pinned");
   li.append(dot, main, end);
   // Tap to reuse the folder for another session there.
   li.onclick = () => { $("path").value = s.folder; $("path").scrollIntoView({ block: "center" }); $("path").focus({ preventScroll: true }); };
   return li;
 }
 
+// Pins and notes live only in this browser, keyed by session id.
+const local = {
+  read(k) { try { return JSON.parse(store.get(k)) || {}; } catch { return {}; } },
+  write(k, map) { store.set(k, Object.keys(map).length ? JSON.stringify(map) : null); },
+};
+const pins = local.read("ccr-pins");
+const notes = local.read("ccr-notes");
+// Id of the session whose note is open for editing.
+let editing = null;
+
+function setNote(id, text) {
+  if (text.trim()) notes[id] = text; else delete notes[id];
+  local.write("ccr-notes", notes);
+}
+
+function forget(id) {
+  delete pins[id]; local.write("ccr-pins", pins);
+  setNote(id, "");
+}
+
 let loading = false;
+const PAGE_SIZE = 10;
+let limit = PAGE_SIZE;
+let lastSessions = [];
 // Quiet loads come from the timer and leave the Refresh button alone.
 async function loadSessions(quiet) {
   if (loading) return;
   loading = true;
   const done = quiet === true ? () => {} : busy($("refresh"));
   const ul = $("sessions");
-  let sessions;
   try {
-    ({ sessions } = await api("sessions"));
+    const r = await api("sessions");
+    // Once per version, so a stale cache cannot loop the page.
+    if (r.version && r.version !== PAGE_VERSION && sessionStorage.getItem("ccr-reloaded") !== r.version) {
+      sessionStorage.setItem("ccr-reloaded", r.version);
+      location.reload();
+      return;
+    }
+    lastSessions = r.sessions;
   } catch (err) {
     if (token && !ul.querySelector("li:not(.empty)")) ul.replaceChildren(el("li", { className: "empty bad", textContent: "Could not load sessions." }));
     return;
   } finally { loading = false; done(); }
-  $("count").textContent = sessions.length ? String(sessions.length) : "";
+  // Rebuilding the list would drop the caret out of a note being typed.
+  if (quiet === true && editing) return;
+  render();
+}
+
+function render() {
+  const ul = $("sessions");
+  if (editing && !lastSessions.some((s) => s.id === editing)) editing = null;
+  // Stable sort, so pinned and unpinned rows each keep newest first.
+  const all = [...lastSessions].sort((a, b) => !!pins[b.id] - !!pins[a.id]);
+  const sessions = all.slice(0, limit);
+  const more = all.length - sessions.length;
+  $("count").textContent = all.length ? String(all.length) : "";
+  const moreButton = $("more");
+  moreButton.hidden = !more;
+  moreButton.textContent = "Show " + Math.min(more, PAGE_SIZE) + " more";
   if (!sessions.length) {
     ul.replaceChildren(el("li", { className: "empty", textContent: "No sessions running." }));
     return;
@@ -598,6 +676,7 @@ async function show() {
 
 $("save").onclick = () => { token = $("token").value.trim(); if (token) { store.set("ccr-token", token); show(); } };
 $("refresh").onclick = () => loadSessions();
+$("more").onclick = () => { limit += PAGE_SIZE; render(); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden && token) loadSessions(); });
 setInterval(() => { if (!document.hidden && token) loadSessions(true); }, 15000);
 $("forget").onclick = () => { store.set("ccr-token", null); token = null; show(); };
@@ -623,6 +702,10 @@ show();
 </body>
 </html>
 """
+# A tab left open across a restart keeps running the old script against the
+# new server; /sessions carries this so the page can reload itself.
+PAGE_VERSION = hashlib.sha1(PAGE.encode()).hexdigest()[:12]
+PAGE = PAGE.replace("__PAGE_VERSION__", PAGE_VERSION)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -667,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/sessions":
             if not self.authorized():
                 return self.send(401, {"error": "unauthorized"})
-            self.send(200, {"sessions": running_sessions()})
+            self.send(200, {"sessions": running_sessions(), "version": PAGE_VERSION})
         else:
             self.send(404, {"error": "not found"})
 

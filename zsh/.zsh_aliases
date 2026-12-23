@@ -10,6 +10,8 @@ cc() {
       -ex) pre+=(--effort xhigh); shift ;;
       -emax) pre+=(--effort max); shift ;;
       -m)  pre+=(--model "$2"); shift 2 ;;
+      # resume keeps the session's old model, so pass the settings default explicitly
+      -l)  pre+=(--model "$(jq -r '.model // "default"' "$HOME/.claude/settings.json")"); shift ;;
       -o)  pre+=(--append-system-prompt-file "$HOME/.claude/prompts/orchestrator.md"); shift ;;
       -rv) pre+=(--append-system-prompt-file "$HOME/.claude/prompts/review.md"); shift ;;
       -r)  pre+=(--remote-control); shift ;;

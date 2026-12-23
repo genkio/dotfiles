@@ -2,8 +2,8 @@
 # ios-testflight - archive an iOS app, sign it with the App Store Connect API key of the asc
 # profile the repo pins in .asc/config.json, and upload it for TestFlight. No Apple ID in Xcode
 # is involved, so accounts on different teams never mix.
-# Signing needs the login keychain, so from a non-GUI shell (ssh, an agent) the build runs in a
-# Terminal.app window and this waits on its log.
+# Signing needs the desktop session's keychains, so from a non-GUI shell (ssh, an agent) the build
+# runs in a Terminal.app window and this waits on its log.
 
 set -euo pipefail
 
@@ -23,6 +23,9 @@ app for the bundle ID (the dry run too: it asks for the next build number).
 The build number is passed as CURRENT_PROJECT_VERSION, so the app needs GENERATE_INFOPLIST_FILE
 or a CFBundleVersion of $(CURRENT_PROJECT_VERSION). Artifacts go to .asc/artifacts/ next to the
 pinned config.
+
+If ~/.config/ios-testflight/env sets SIGN_KEYCHAIN and SIGN_KEYCHAIN_PASSWORD_FILE, that keychain is
+unlocked before the build.
 EOF
 }
 
@@ -31,6 +34,18 @@ self="$(cd "$(dirname "$0")" && pwd)/$name"
 die() { echo "$name: $*" >&2; exit 1; }
 
 # --- inner: the actual build, in a GUI login session ---------------------------
+
+# The signing identity's own keychain locks at every restart, and its password prompt would hang a
+# build that nobody is at the mac to answer.
+unlock_signing_keychain() (
+  env="$HOME/.config/ios-testflight/env"
+  [ -r "$env" ] || exit 0
+  . "$env"
+  [ -f "${SIGN_KEYCHAIN:-}" ] && [ -r "${SIGN_KEYCHAIN_PASSWORD_FILE:-}" ] || exit 0
+  password="$(cat "$SIGN_KEYCHAIN_PASSWORD_FILE")" || exit 1
+  # on stdin, because ps shows every user a command's arguments
+  printf 'unlock-keychain -p "%s" "%s"\n' "$password" "$SIGN_KEYCHAIN" | security -i >/dev/null
+)
 
 release() {
   local target="" scheme="" wait=0 dry=0
@@ -110,6 +125,7 @@ for t in json.load(sys.stdin):
     echo "project ${container[*]}, scheme $scheme, bundle $BUNDLE_ID, team $TEAM_ID, key $KEY_ID, next build $build"
     return
   fi
+  unlock_signing_keychain || die "could not unlock the signing keychain"
   echo "Archiving $scheme ($BUNDLE_ID) as build $build"
 
   local out="$root/.asc/artifacts"

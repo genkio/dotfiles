@@ -77,7 +77,7 @@ Check it with `asc apps list --bundle-id <bundle-id>`: seeing it through the API
 
 ## 5. Build and TestFlight
 
-Run `ios-testflight --dry-run` to see the resolved project, scheme, bundle ID, team, key and next build number, then `ios-testflight [dir] [--scheme NAME] [--wait]` to archive, sign and upload. Signing needs the login keychain, so from a non-GUI shell it builds in a Terminal window and waits. Processing errors arrive by email, not in the upload output; wait for `VALID` in `asc builds list` before using a build.
+Run `ios-testflight --dry-run` to see the resolved project, scheme, bundle ID, team, key and next build number, then `ios-testflight [dir] [--scheme NAME] [--wait]` to archive, sign and upload. Signing needs the desktop session's keychains, so from a non-GUI shell it builds in a Terminal window and waits. A signing identity in its own keychain locks at every restart; the script unlocks it from `SIGN_KEYCHAIN` and `SIGN_KEYCHAIN_PASSWORD_FILE` in `~/.config/ios-testflight/env`. Processing errors arrive by email, not in the upload output; wait for `VALID` in `asc builds list` before using a build.
 
 For testing, create an internal group with `--internal --access-all-builds` and add the account holder; internal builds need no beta review.
 

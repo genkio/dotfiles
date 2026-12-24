@@ -2,6 +2,9 @@
 # ccr-web - a small page that starts, lists and ends Remote Control Claude
 # sessions, so the phone app can pick them up, served through Tailscale serve
 # or funnel. Stdlib only: launchd runs it with the system python.
+#
+# Each saved Herdr machine gets a tab. Requests for one go over ssh to the
+# ccr-web running there.
 
 import glob
 import hashlib
@@ -11,12 +14,13 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 HOME = os.path.expanduser("~")
 TOKEN_FILE = os.environ.get(
@@ -367,6 +371,61 @@ def trusted_projects():
     return sorted(out)
 
 
+SELF = socket.gethostname().split(".")[0]
+HERDR = os.environ.get("HERDR_BIN") or shutil.which("herdr") or os.path.join(HOME, ".local", "bin", "herdr")
+
+
+# Saved Herdr machines as label -> ssh target.
+def peers():
+    try:
+        out = subprocess.run([HERDR, "machine", "list"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=10).stdout.decode()
+    except Exception:
+        return {}
+    found = {}
+    for line in out.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 5 and cols[4] == "enabled" and cols[1] != SELF:
+            found[cols[1]] = cols[2]
+    return found
+
+
+# Runs on the peer, so its token never leaves it. The token goes to curl on
+# stdin to stay out of ps, which moves the request body to fd 3.
+PEER_CURL = (
+    "exec 3<&0; "
+    "printf 'header = \"Authorization: Bearer %%s\"\\n' "
+    "\"$(cat \"${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/ccr-web.token\")\" | "
+    "curl -sS -m %d -K - -w '\\n%%{http_code}' %s http://127.0.0.1:%d%s"
+)
+
+
+def ask_peer(machine, target, route, body=None):
+    # A start may take 60s there.
+    limit = 30 if body is None else 75
+    post = "" if body is None else "-H 'Content-Type: application/json' --data-binary @/dev/fd/3"
+    try:
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
+                            "--", target, PEER_CURL % (limit, post, PORT, route)],
+                           input=body or b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit + 10)
+    except subprocess.TimeoutExpired:
+        return 502, {"error": "%s did not answer in time" % machine}
+    data, _, code = p.stdout.decode(errors="replace").rpartition("\n")
+    # curl reports 000 when nothing answered on the peer's port.
+    if p.returncode != 0 or code == "000":
+        why = (p.stderr.decode(errors="replace").strip().splitlines() or ["ssh failed"])[-1]
+        hint = " Run make ccr there." if code == "000" else ""
+        return 502, {"error": "Could not reach ccr-web on %s: %s.%s" % (machine, why.rstrip("."), hint)}
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        reply = None
+    # A 401 passed through would make the page drop its own token.
+    if code not in ("200", "400") or not isinstance(reply, dict):
+        return 502, {"error": "ccr-web on %s answered %s. Run make ccr there." % (machine, code)}
+    return int(code), reply
+
+
 PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -389,6 +448,10 @@ button { width: 100%; margin-top: 22px; padding: 14px; font-size: 17px; font-wei
 button:disabled { opacity: .5; }
 pre { white-space: pre-wrap; word-break: break-word; margin: 18px 0 0; padding: 12px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); font-size: 13px; }
 pre:empty { display: none; }
+#machines { display: flex; margin-bottom: 18px; overflow-x: auto; border-bottom: 1px solid var(--line); }
+#machines button { position: relative; flex: 1 0 auto; width: auto; margin: 0; padding: 10px 12px; border-radius: 0; background: none; color: var(--muted); font-size: 15px; }
+#machines button[aria-pressed=true] { color: var(--accent); }
+#machines button[aria-pressed=true]::after { content: ""; position: absolute; inset: auto 0 0; border-bottom: 3px solid var(--accent); }
 h2 { display: flex; justify-content: space-between; align-items: baseline; font-size: 15px; margin: 28px 0 8px; }
 h2 .count { margin-left: 6px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 h2 button { width: auto; margin: 0; padding: 0; background: none; color: var(--accent); font-size: 14px; font-weight: 500; }
@@ -431,7 +494,7 @@ button .spin { margin-right: 8px; }
 @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2s; } .dot.busy { animation: none; } }
 .empty { padding: 12px; color: var(--muted); font-size: 14px; }
 .ok { color: var(--ok); } .bad { color: var(--bad); }
-#auth[hidden], #form[hidden], #more[hidden] { display: none; }
+#auth[hidden], #form[hidden], #more[hidden], #machines[hidden] { display: none; }
 .link { background: none; color: var(--muted); font-size: 13px; font-weight: 400; padding: 6px; margin-top: 12px; }
 </style>
 </head>
@@ -444,6 +507,7 @@ button .spin { margin-right: 8px; }
   <button id="save">Save</button>
 </div>
 <form id="form" hidden>
+  <div id="machines" role="group" aria-label="Machine" hidden></div>
   <label for="path">Folder under home</label>
   <input id="path" type="text" list="projects" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="dotfiles" required>
   <datalist id="projects"></datalist>
@@ -474,14 +538,19 @@ let token = store.get("ccr-token");
 // Served under a route like /ccr, with or without the trailing slash.
 const base = location.pathname.replace(/\\/?$/, "/");
 
+// Label of the peer whose tab is open; empty for the machine serving the page.
+let machine = store.get("ccr-machine") || "";
+
 async function api(path, body) {
-  const r = await fetch(base + path, {
+  const r = await fetch(base + path + (machine ? "?machine=" + encodeURIComponent(machine) : ""), {
     method: body ? "POST" : "GET",
     headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (r.status === 401) { store.set("ccr-token", null); token = null; show(); throw new Error("bad token"); }
-  return r.json();
+  const data = await r.json();
+  if (r.status === 502) throw Object.assign(new Error(data.error), { peer: true });
+  return data;
 }
 
 const el = (tag, props) => Object.assign(document.createElement(tag), props);
@@ -540,7 +609,8 @@ function sessionRow(s) {
   meta.append(el("span", { className: "where", textContent: s.folder }));
   if (s.contextSize) meta.append(context(s));
   const actions = el("div", { className: "actions" });
-  if (s.url) {
+  // A peer sends this, and a javascript: link would run with our token.
+  if (String(s.url).startsWith("https://claude.ai/code/")) {
     const open = el("a", { className: "open", href: s.url, textContent: "Open in Claude ›" });
     open.onclick = (e) => e.stopPropagation();
     actions.append(open);
@@ -616,18 +686,21 @@ function forget(id) {
   setNote(id, "");
 }
 
-let loading = false;
+// Machine being loaded, or null.
+let loading = null;
 const PAGE_SIZE = 10;
 let limit = PAGE_SIZE;
 let lastSessions = [];
 // Quiet loads come from the timer and leave the Refresh button alone.
 async function loadSessions(quiet) {
-  if (loading) return;
-  loading = true;
-  const done = quiet === true ? () => {} : busy($("refresh"));
+  if (loading === machine) return;
+  const asked = loading = machine;
+  // Disabled means the last tab's load still owns the button.
+  const done = quiet === true || $("refresh").disabled ? () => {} : busy($("refresh"));
   const ul = $("sessions");
   try {
     const r = await api("sessions");
+    if (asked !== machine) return;
     // Once per version, so a stale cache cannot loop the page.
     if (r.version && r.version !== PAGE_VERSION && sessionStorage.getItem("ccr-reloaded") !== r.version) {
       sessionStorage.setItem("ccr-reloaded", r.version);
@@ -636,12 +709,23 @@ async function loadSessions(quiet) {
     }
     lastSessions = r.sessions;
   } catch (err) {
-    if (token && !ul.querySelector("li:not(.empty)")) ul.replaceChildren(el("li", { className: "empty bad", textContent: "Could not load sessions." }));
+    if (asked !== machine) return;
+    // Rows of a peer that stopped answering would look live, so they go.
+    if (token && !editing && (err.peer || !ul.querySelector("li:not(.empty)"))) {
+      clearSessions(el("li", { className: "empty bad", textContent: err.peer ? err.message : "Could not load sessions." }));
+    }
     return;
-  } finally { loading = false; done(); }
+  } finally { if (loading === asked) loading = null; done(); }
   // Rebuilding the list would drop the caret out of a note being typed.
   if (quiet === true && editing) return;
   render();
+}
+
+function clearSessions(row) {
+  lastSessions = [];
+  $("count").textContent = "";
+  $("more").hidden = true;
+  $("sessions").replaceChildren(row);
 }
 
 function render() {
@@ -662,16 +746,51 @@ function render() {
   ul.replaceChildren(...sessions.map(sessionRow));
 }
 
+async function loadMachines() {
+  const { self, peers } = await api("machines");
+  if (!peers.includes(machine)) machine = "";
+  $("machines").hidden = !peers.length;
+  $("machines").replaceChildren(...["", ...peers].map((name) => {
+    const b = el("button", { type: "button", textContent: name || self });
+    b.setAttribute("aria-pressed", name === machine);
+    b.onclick = () => openMachine(name, b);
+    return b;
+  }));
+}
+
+function openMachine(name, button) {
+  if (name === machine) return;
+  machine = name;
+  store.set("ccr-machine", name || null);
+  for (const b of $("machines").children) b.setAttribute("aria-pressed", b === button);
+  editing = null;
+  limit = PAGE_SIZE;
+  $("out").textContent = "";
+  $("projects").replaceChildren();
+  const waiting = el("li", { className: "empty" });
+  waiting.append(spinner());
+  clearSessions(waiting);
+  loadProjects();
+  loadSessions(true);
+}
+
 async function show() {
   $("auth").hidden = !!token;
   $("form").hidden = !token;
   if (!token) return;
   $("path").value = store.get("ccr-path") || "";
+  try { await loadMachines(); } catch { machine = ""; }
+  loadProjects();
+  loadSessions();
+}
+
+async function loadProjects() {
+  const asked = machine;
   try {
     const { projects } = await api("projects");
+    if (asked !== machine) return;
     $("projects").replaceChildren(...projects.map((p) => Object.assign(document.createElement("option"), { value: p })));
   } catch {}
-  loadSessions();
 }
 
 $("save").onclick = () => { token = $("token").value.trim(); if (token) { store.set("ccr-token", token); show(); } };
@@ -739,17 +858,46 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(1)
         return False
 
+    # Answers for the peer named in the query; False when there is none.
+    def ask(self, route, body=None):
+        machine = parse_qs(urlsplit(self.path).query).get("machine", [""])[0]
+        if not machine:
+            return False
+        target = peers().get(machine)
+        if not target:
+            self.send(502, {"error": "%s is not a saved Herdr machine" % machine})
+            return True
+        code, reply = ask_peer(machine, target, route, body)
+        if route == "/sessions" and code == 200:
+            # The page compares this with its own version, not the peer's.
+            reply["version"] = PAGE_VERSION
+        if body is not None:
+            self.log_message("%s%s -> %s", machine, route, code)
+            if "output" in reply:
+                # The answer can land after a switch to another tab.
+                reply["output"] = "%s: %s" % (machine, reply["output"])
+        self.send(code, reply)
+        return True
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/":
             self.send(200, PAGE, "text/html")
+        elif path == "/machines":
+            if not self.authorized():
+                return self.send(401, {"error": "unauthorized"})
+            self.send(200, {"self": SELF, "peers": sorted(peers())})
         elif path == "/projects":
             if not self.authorized():
                 return self.send(401, {"error": "unauthorized"})
+            if self.ask(path):
+                return
             self.send(200, {"projects": trusted_projects()})
         elif path == "/sessions":
             if not self.authorized():
                 return self.send(401, {"error": "unauthorized"})
+            if self.ask(path):
+                return
             self.send(200, {"sessions": running_sessions(), "version": PAGE_VERSION})
         else:
             self.send(404, {"error": "not found"})
@@ -762,9 +910,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(401, {"error": "unauthorized"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
+            body = self.rfile.read(min(n, 4096)) or b"{}"
+            req = json.loads(body)
         except Exception:
             return self.send(400, {"ok": False, "output": "bad request"})
+        if self.ask(route, body):
+            return
 
         if route == "/end":
             sid = str(req.get("id", ""))
